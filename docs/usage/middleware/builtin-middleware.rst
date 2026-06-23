@@ -353,6 +353,14 @@ and load the appropriate data from the store
 .. literalinclude:: /examples/middleware/session/file_store.py
 
 
+Any :class:`~litestar.stores.base.Store` can back server-side sessions; just register it under
+the ``"sessions"`` name. For example, :class:`~litestar.stores.dynamodb.DynamoDBStore` (which
+requires the ``dynamodb`` extra) is wired up the same way:
+
+.. literalinclude:: /examples/middleware/session/dynamodb_store.py
+    :caption: Storing server-side sessions in DynamoDB.
+
+
 .. seealso::
 
     * :doc:`/usage/stores`

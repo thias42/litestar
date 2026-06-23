@@ -41,6 +41,38 @@ Built-in stores
     At the time of writing, :class:`Valkey <valkey.asyncio.Valkey>` is equivalent to :class:`redis.asyncio.Redis`,
     and all notes pertaining to Redis also apply to Valkey.
 
+:class:`DynamoDBStore <litestar.stores.dynamodb.DynamoDBStore>`
+    A store backed by `Amazon DynamoDB <https://aws.amazon.com/dynamodb/>`_, using :class:`aioboto3` for asynchronous
+    access. It is a good fit for applications already running on AWS that want a fully managed, serverless backend
+    without operating a separate Redis instance. Expiry uses DynamoDB's native
+    `TTL <https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html>`_ for automatic reclamation and is
+    additionally enforced on read so expiration is exact. Offers `namespacing`_ via a key prefix. The underlying client
+    is built and bound to the application's event loop at startup and closed when it shuts down (via the store's lifespan
+    integration), so its lifecycle is not tied to the first request; constructing the store performs no AWS calls. The
+    table can be provisioned externally, or created automatically (and TTL enabled) at startup by passing
+    ``create_table=True`` - otherwise the first DynamoDB round-trip happens on first use. Requires the ``dynamodb`` extra
+    (``pip install litestar[dynamodb]``).
+
+    .. warning::
+        DynamoDB limits a single item to `400 KB
+        <https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html#limits-items>`_ (key, value
+        and expiry attribute combined). Since stores receive already-serialized ``bytes``, this caps the size of a single
+        cached value; exceeding it raises a ``ValidationException`` rather than truncating. Unlike the Redis, Valkey and
+        file backends, this makes ``DynamoDBStore`` unsuitable for caching very large payloads.
+
+    .. admonition:: IAM permissions
+        :class: note
+
+        Normal operation only needs the *data-plane* actions ``dynamodb:GetItem``,
+        ``dynamodb:PutItem``, ``dynamodb:UpdateItem``, ``dynamodb:DeleteItem``, ``dynamodb:Scan`` and
+        ``dynamodb:BatchWriteItem`` (the last two only for :meth:`delete_all <litestar.stores.dynamodb.DynamoDBStore.delete_all>`).
+        ``create_table=True`` additionally requires the *control-plane* actions ``dynamodb:CreateTable``,
+        ``dynamodb:DescribeTable`` and ``dynamodb:UpdateTimeToLive``, issues a ``CreateTable`` call on every startup
+        (counting against DynamoDB's low control-plane throttling limits), and blocks startup until the table is active on
+        first creation. In production, provision the table out of band (e.g. via IaC), leave ``create_table`` at its
+        default of ``False``, and grant the application only the data-plane actions; reserve ``create_table=True`` for
+        local development, tests and first-run convenience.
+
 .. admonition:: Why not memcached?
     :class: info
 

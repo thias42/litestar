@@ -10,6 +10,7 @@ import shutil
 import string
 import sys
 from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import suppress
 from datetime import datetime
 from os import urandom
 from pathlib import Path
@@ -30,6 +31,7 @@ from litestar.middleware.session.client_side import ClientSideSessionBackend, Co
 from litestar.middleware.session.server_side import ServerSideSessionBackend, ServerSideSessionConfig
 from litestar.openapi.config import OpenAPIConfig
 from litestar.stores.base import Store
+from litestar.stores.dynamodb import DynamoDBStore
 from litestar.stores.file import FileStore
 from litestar.stores.memory import MemoryStore
 from litestar.stores.redis import RedisStore
@@ -113,12 +115,60 @@ def file_store_create_directories_flag_false(tmp_path: Path) -> FileStore:
     return FileStore(path=tmp_path.joinpath("subdir"), create_directories=False)
 
 
+@pytest.fixture(scope="session")
+def moto_dynamodb_server() -> Generator[str, None, None]:
+    # in-process moto mocking does not work with aiobotocore's HTTP layer, so we run a real
+    # (in-thread) moto server and point the store's client at it via ``endpoint_url``
+    from moto.server import ThreadedMotoServer
+
+    server = ThreadedMotoServer(port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    yield f"http://{host}:{port}"
+    server.stop()
+
+
+@pytest.fixture()
+async def dynamodb_store(moto_dynamodb_server: str) -> AsyncGenerator[DynamoDBStore, None]:
+    import aioboto3
+
+    session = aioboto3.Session(
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+        aws_session_token="testing",
+        region_name="us-east-1",
+    )
+    store = DynamoDBStore(
+        "litestar",
+        session=session,
+        endpoint_url=moto_dynamodb_server,
+        region_name="us-east-1",
+        create_table=True,
+    )
+    # the store is intentionally not entered here: aioboto3 clients are bound to the event
+    # loop they are created on, so it must open on the loop that uses it. Direct calls open it
+    # on the test loop; tests using TestClient open it via the app lifespan on the portal loop.
+    try:
+        yield store
+    finally:
+        # drop the table so each test starts from a clean slate (the moto server is shared);
+        # ``_get_client`` (re)opens a client on the current loop if needed
+        client = await store._get_client()
+        with suppress(client.exceptions.ResourceNotFoundException):
+            await client.delete_table(TableName=store.table_name)
+            await client.get_waiter("table_not_exists").wait(TableName=store.table_name)
+        await store.__aexit__(None, None, None)
+
+
 @pytest.fixture(
     params=[
         pytest.param("redis_store", marks=pytest.mark.xdist_group("redis")),
         pytest.param("valkey_store", marks=pytest.mark.xdist_group("valkey")),
         "memory_store",
         "file_store",
+        "dynamodb_store",
     ]
 )
 def store(request: FixtureRequest) -> Store:

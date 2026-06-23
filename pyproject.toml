@@ -56,12 +56,14 @@ zstd = [
 ]
 cli = ["jsbeautifier", "uvicorn[standard]"]
 cryptography = ["cryptography"]
+dynamodb = ["aioboto3"]
 full = [
   """litestar[annotated-types, \
     attrs, \
     brotli, \
     cli, \
     cryptography, \
+    dynamodb, \
     jinja, \
     jwt, \
     mako, \
@@ -183,6 +185,7 @@ linting = [
 test = [
   "aiohttp>=3.11.14",
   "covdefaults",
+  "moto[server]>=5",
   "pytest>=8.4",
   "pytest-asyncio>0.24.0",
   "pytest-cov",
@@ -267,6 +270,12 @@ warn_unreachable = true
 ignore_errors = true
 module = ["tests.examples.*", "tests.docker_service_fixtures"]
 
+# ``moto`` ships a ``py.typed`` marker, so mypy follows into its (large) source tree, which
+# trips a typeshed module-collision bug. It is a test-only dependency - skip analyzing it.
+[[tool.mypy.overrides]]
+follow_imports = "skip"
+module = ["moto", "moto.*"]
+
 [[tool.mypy.overrides]]
 disable_error_code = ["truthy-bool"]
 module = ["tests.*"]
@@ -290,6 +299,10 @@ module = ["tests.unit.test_plugins.test_pydantic.test_openapi"]
 [[tool.mypy.overrides]]
 ignore_missing_imports = true
 module = [
+  "aioboto3",
+  "aioboto3.*",
+  "botocore",
+  "botocore.*",
   "brotli.*",
   "fsspec.*",
   "jsbeautifier.*",

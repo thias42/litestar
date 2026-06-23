@@ -4,6 +4,7 @@ import asyncio
 import math
 import shutil
 import string
+import time
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -15,6 +16,7 @@ from pytest_mock import MockerFixture
 from time_machine import Traveller
 
 from litestar.exceptions import ImproperlyConfiguredException
+from litestar.stores.dynamodb import DynamoDBStore
 from litestar.stores.file import FileStore
 from litestar.stores.memory import MemoryStore
 from litestar.stores.redis import RedisStore
@@ -450,6 +452,7 @@ def test_file_with_namespace_invalid_namespace_char(file_store: FileStore, inval
         pytest.param("redis_store", marks=pytest.mark.xdist_group("redis")),
         pytest.param("valkey_store", marks=pytest.mark.xdist_group("valkey")),
         "file_store",
+        "dynamodb_store",
     ]
 )
 def namespaced_store(request: FixtureRequest) -> NamespacedStore:
@@ -541,6 +544,107 @@ def test_registry_register_exist_override(memory_store: MemoryStore) -> None:
 
     registry.register("foo", memory_store, allow_override=True)
     assert registry.get("foo") is memory_store
+
+
+async def test_dynamodb_create_table_enables_ttl(dynamodb_store: DynamoDBStore) -> None:
+    client = await dynamodb_store._get_client()
+
+    description = await client.describe_table(TableName=dynamodb_store.table_name)
+    assert description["Table"]["TableStatus"] == "ACTIVE"
+
+    ttl = await client.describe_time_to_live(TableName=dynamodb_store.table_name)
+    ttl_description = ttl["TimeToLiveDescription"]
+    assert ttl_description["TimeToLiveStatus"] == "ENABLED"
+    assert ttl_description["AttributeName"] == "expires_at"
+
+
+async def test_dynamodb_lifecycle_opens_and_closes_client(moto_dynamodb_server: str) -> None:
+    import aioboto3
+
+    session = aioboto3.Session(
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+        aws_session_token="testing",
+        region_name="us-east-1",
+    )
+    store = DynamoDBStore(
+        "litestar_lifecycle",
+        session=session,
+        endpoint_url=moto_dynamodb_server,
+        region_name="us-east-1",
+        create_table=True,
+    )
+
+    # the client is not opened lazily - only when the store is entered (or used standalone)
+    assert not store._client
+
+    async with store:
+        # entering the store (as the app lifespan does on startup) opens the client
+        assert store._client
+        await store.set("foo", b"bar")
+        assert await store.get("foo") == b"bar"
+
+    # exiting the store (as the app lifespan does on shutdown) disposes of the client
+    assert not store._client
+
+
+async def test_dynamodb_expired_unswept_item_is_absent(dynamodb_store: DynamoDBStore) -> None:
+    # DynamoDB TTL deletion is lazy (can lag the expiry timestamp by hours), so an item may be
+    # physically present in the table while already past its expiry. Simulate that by writing an
+    # item with a timestamp an hour in the past directly. get/exists/expires_in must all treat it
+    # as gone via the client-side expiry check, never serving the stale value.
+    client = await dynamodb_store._get_client()
+    made_key = dynamodb_store._make_key("stale")
+    past = int(time.time()) - 3600
+    await client.put_item(
+        TableName=dynamodb_store.table_name,
+        Item={"key": {"S": made_key}, "value": {"B": b"stale"}, "expires_at": {"N": str(past)}},
+    )
+    # the item is genuinely present (not swept) ...
+    raw = await client.get_item(TableName=dynamodb_store.table_name, Key={"key": {"S": made_key}}, ConsistentRead=True)
+    assert "Item" in raw
+    # ... but the store treats it as expired
+    assert await dynamodb_store.get("stale") is None
+    assert await dynamodb_store.exists("stale") is False
+    assert await dynamodb_store.expires_in("stale") is None
+
+
+async def test_dynamodb_exists(dynamodb_store: DynamoDBStore) -> None:
+    assert await dynamodb_store.exists("foo") is False
+    await dynamodb_store.set("foo", b"bar")  # no expiry
+    assert await dynamodb_store.exists("foo") is True
+    await dynamodb_store.set("baz", b"bar", expires_in=300)  # not yet expired
+    assert await dynamodb_store.exists("baz") is True
+
+
+def test_dynamodb_namespaced_key(dynamodb_store: DynamoDBStore) -> None:
+    assert dynamodb_store.namespace == "LITESTAR"
+    assert dynamodb_store._make_key("foo") == "LITESTAR:foo"
+
+
+def test_dynamodb_with_namespace_shares_client(dynamodb_store: DynamoDBStore) -> None:
+    namespaced = dynamodb_store.with_namespace("TEST")
+    namespaced_foo = namespaced.with_namespace("FOO")
+    assert namespaced.namespace == "LITESTAR_TEST"
+    assert namespaced_foo.namespace == "LITESTAR_TEST_FOO"
+    # children (and grandchildren) delegate to the root store, sharing its single client
+    assert namespaced._parent is dynamodb_store
+    assert namespaced_foo._parent is dynamodb_store
+
+
+async def test_dynamodb_delete_all_no_namespace_raises(moto_dynamodb_server: str) -> None:
+    import aioboto3
+
+    session = aioboto3.Session(
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+        aws_session_token="testing",
+        region_name="us-east-1",
+    )
+    store = DynamoDBStore("litestar", session=session, endpoint_url=moto_dynamodb_server, namespace=None)
+
+    with pytest.raises(ImproperlyConfiguredException):
+        await store.delete_all()
 
 
 async def test_file_store_handle_rename_fail(file_store: FileStore, mocker: MockerFixture) -> None:

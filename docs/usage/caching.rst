@@ -54,6 +54,14 @@ any :class:`~.stores.base.Store`, for example :class:`~.stores.redis.RedisStore`
     :language: python
     :caption: Using Redis as the cache store.
 
+The same wiring works for any other backend. For example, :class:`~.stores.dynamodb.DynamoDBStore`
+(which requires the ``dynamodb`` extra) is configured identically - register it under a name in
+``stores`` and point :class:`~.config.response_cache.ResponseCacheConfig` at that name:
+
+.. literalinclude:: /examples/caching/dynamodb_store.py
+    :language: python
+    :caption: Using DynamoDB as the cache store.
+
 Specifying a cache key builder
 ++++++++++++++++++++++++++++++
 
